@@ -10,8 +10,9 @@ NC='\033[0m' # No Color
 # Output file
 CSV_FILE="all-cluster-certificates.csv"
 
-echo -e "${BLUE}🔍 Cluster-Wide Certificate Discovery${NC}"
+echo -e "${BLUE}🔍 RHACS Operator Certificate Discovery${NC}"
 echo "======================================"
+echo -e "${YELLOW}Scanning namespace: rhacs-operator${NC}"
 echo ""
 
 # Check for required tools
@@ -367,70 +368,97 @@ process_resource() {
         return
     fi
     
-    # Extract data fields that might contain certificates
-    local data_fields=""
-    local has_cert_data=false
+    # Extract ALL data fields and check each one for certificate content
+    # Get all data field names
+    local all_fields=$(echo "$resource_json" | jq -r '.data | keys[]' 2>/dev/null)
     
-    # Check for certificate-related data fields
-    local tls_crt=$(echo "$resource_json" | jq -r '.data."tls.crt" // empty')
-    local tls_key=$(echo "$resource_json" | jq -r '.data."tls.key" // empty')
-    local ca_crt=$(echo "$resource_json" | jq -r '.data."ca.crt" // empty')
-    local ca_bundle=$(echo "$resource_json" | jq -r '.data."ca-bundle.crt" // empty')
-    local cert_crt=$(echo "$resource_json" | jq -r '.data."cert.crt" // empty')
-    local cert_key=$(echo "$resource_json" | jq -r '.data."cert.key" // empty')
-    
-    # Build data fields list
-    local fields=()
-    [[ -n "$tls_crt" ]] && fields+=("tls.crt") && has_cert_data=true
-    [[ -n "$tls_key" ]] && fields+=("tls.key")
-    [[ -n "$ca_crt" ]] && fields+=("ca.crt") && has_cert_data=true
-    [[ -n "$ca_bundle" ]] && fields+=("ca-bundle.crt") && has_cert_data=true
-    [[ -n "$cert_crt" ]] && fields+=("cert.crt") && has_cert_data=true
-    [[ -n "$cert_key" ]] && fields+=("cert.key")
-    
-    # Skip if no certificate data
-    if [[ "$has_cert_data" == false ]]; then
+    if [[ -z "$all_fields" ]]; then
         return
     fi
     
-    data_fields=$(IFS=","; echo "${fields[*]}")
+    # Find all certificate fields
+    local cert_fields=()
     
-    # Extract certificate data for validity checking
-    local cert_data=""
-    local validity_years=""
-    local actual_expiry=""
+    while IFS= read -r field; do
+        if [[ -z "$field" ]]; then
+            continue
+        fi
+        
+        local field_value=$(echo "$resource_json" | jq -r ".data.\"$field\" // empty" 2>/dev/null)
+        if [[ -z "$field_value" ]]; then
+            continue
+        fi
+        
+        # Decode the field value based on resource type
+        local decoded_value=""
+        if [[ "$resource_type" == "secret" ]]; then
+            # For secrets, data is base64 encoded
+            decoded_value=$(echo "$field_value" | base64 -d 2>/dev/null)
+        elif [[ "$resource_type" == "configmap" ]]; then
+            # For configmaps, data is plain text
+            decoded_value="$field_value"
+        fi
+        
+        # Check if this field contains certificate data
+        if [[ "$decoded_value" == *"-----BEGIN CERTIFICATE-----"* ]]; then
+            cert_fields+=("$field")
+        fi
+    done <<< "$all_fields"
     
-    if [[ "$resource_type" == "secret" ]]; then
-        # For secrets, data is base64 encoded in JSON
-        if [[ -n "$tls_crt" ]]; then
-            cert_data=$(echo "$tls_crt" | base64 -d 2>/dev/null)
-        elif [[ -n "$ca_crt" ]]; then
-            cert_data=$(echo "$ca_crt" | base64 -d 2>/dev/null)
-        elif [[ -n "$cert_crt" ]]; then
-            cert_data=$(echo "$cert_crt" | base64 -d 2>/dev/null)
-        fi
-    elif [[ "$resource_type" == "configmap" ]]; then
-        # For configmaps, data is plain text in JSON
-        if [[ -n "$ca_bundle" ]]; then
-            cert_data="$ca_bundle"
-        elif [[ -n "$tls_crt" ]]; then
-            cert_data="$tls_crt"
-        elif [[ -n "$ca_crt" ]]; then
-            cert_data="$ca_crt"
-        elif [[ -n "$cert_crt" ]]; then
-            cert_data="$cert_crt"
-        fi
+    # Skip if no certificate data found
+    if [[ ${#cert_fields[@]} -eq 0 ]]; then
+        return
     fi
     
-    # Get validity information and fingerprint
+    # Process each certificate field separately (generate one row per certificate)
+    for cert_field in "${cert_fields[@]}"; do
+        process_certificate_field "$resource_type" "$resource_json" "$name" "$namespace" "$cert_field"
+    done
+}
+
+# Function to process a single certificate field and output a CSV row
+process_certificate_field() {
+    local resource_type="$1"
+    local resource_json="$2"
+    local name="$3"
+    local namespace="$4"
+    local cert_field="$5"
+    
+    # Get the certificate data for this specific field
+    local field_value=$(echo "$resource_json" | jq -r ".data.\"$cert_field\" // empty" 2>/dev/null)
+    if [[ -z "$field_value" ]]; then
+        return
+    fi
+    
+    # Decode the field value based on resource type
+    local cert_data=""
+    if [[ "$resource_type" == "secret" ]]; then
+        # For secrets, data is base64 encoded
+        cert_data=$(echo "$field_value" | base64 -d 2>/dev/null)
+    elif [[ "$resource_type" == "configmap" ]]; then
+        # For configmaps, data is plain text
+        cert_data="$field_value"
+    fi
+    
+    # Verify it contains a certificate
+    if [[ "$cert_data" != *"-----BEGIN CERTIFICATE-----"* ]]; then
+        return
+    fi
+    
+    local validity_years=""
+    local actual_expiry=""
     local fingerprint=""
+    local issuer=""
+    local validity_days=""
+    
+    # Get validity information and fingerprint
     if [[ -n "$cert_data" ]]; then
         local validity_info=$(get_cert_validity "$cert_data")
         if [[ -n "$validity_info" ]]; then
             validity_years=$(echo "$validity_info" | cut -d'|' -f1)
             actual_expiry=$(echo "$validity_info" | cut -d'|' -f2)
         fi
-        # Get fingerprint from certificate data (already have it, no extra API call needed)
+        # Get fingerprint from certificate data
         fingerprint=$(get_cert_fingerprint "$cert_data")
         
         # Get certificate issuer for signer analysis
@@ -438,35 +466,21 @@ process_resource() {
         
         # Get certificate validity in days for rotation analysis
         validity_days=$(get_cert_validity_days "$cert_data")
-        
-        # Check for CA bundles
-        has_service_ca_bundle=$(echo "$resource_json" | jq -r '.data | has("service-ca.crt")')
-        has_platform_ca_bundle=$(echo "$resource_json" | jq -r '.data | has("ca-bundle.crt") or .data | has("ca.crt")')
     fi
+    
+    # Check for CA bundles
+    local has_service_ca_bundle=$(echo "$resource_json" | jq -r '.data | has("service-ca.crt")')
+    local has_platform_ca_bundle=$(echo "$resource_json" | jq -r '.data | has("ca-bundle.crt") or .data | has("ca.crt")')
     
     # Build commands
     local oc_command="oc describe $resource_type -n $namespace $name"
     local openssl_command=""
     
-    # Build openssl command based on available certificate data
+    # Build openssl command based on this specific certificate field
     if [[ "$resource_type" == "secret" ]]; then
-        if [[ -n "$tls_crt" ]]; then
-            openssl_command="oc get $resource_type -n $namespace $name -o go-template='{{index .data \"tls.crt\"}}' | base64 -d | openssl x509 -noout -text"
-        elif [[ -n "$ca_crt" ]]; then
-            openssl_command="oc get $resource_type -n $namespace $name -o go-template='{{index .data \"ca.crt\"}}' | base64 -d | openssl x509 -noout -text"
-        elif [[ -n "$cert_crt" ]]; then
-            openssl_command="oc get $resource_type -n $namespace $name -o go-template='{{index .data \"cert.crt\"}}' | base64 -d | openssl x509 -noout -text"
-        fi
+        openssl_command="oc get $resource_type -n $namespace $name -o go-template='{{index .data \"$cert_field\"}}' | base64 -d | openssl x509 -noout -text"
     elif [[ "$resource_type" == "configmap" ]]; then
-        if [[ -n "$ca_bundle" ]]; then
-            openssl_command="oc get $resource_type -n $namespace $name -o go-template='{{index .data \"ca-bundle.crt\"}}' | openssl x509 -noout -text"
-        elif [[ -n "$tls_crt" ]]; then
-            openssl_command="oc get $resource_type -n $namespace $name -o go-template='{{index .data \"tls.crt\"}}' | openssl x509 -noout -text"
-        elif [[ -n "$ca_crt" ]]; then
-            openssl_command="oc get $resource_type -n $namespace $name -o go-template='{{index .data \"ca.crt\"}}' | openssl x509 -noout -text"
-        elif [[ -n "$cert_crt" ]]; then
-            openssl_command="oc get $resource_type -n $namespace $name -o go-template='{{index .data \"cert.crt\"}}' | openssl x509 -noout -text"
-        fi
+        openssl_command="oc get $resource_type -n $namespace $name -o go-template='{{index .data \"$cert_field\"}}' | openssl x509 -noout -text"
     fi
     
     # Check if certificate is managed by OpenShift
@@ -710,7 +724,7 @@ process_resource() {
     csv_line+="$(escape_csv "$resource_type"),"
     csv_line+="$(escape_csv "$name"),"
     csv_line+="$(escape_csv "$namespace"),"
-    csv_line+="$(escape_csv "$data_fields"),"
+    csv_line+="$(escape_csv "$cert_field"),"
     csv_line+="$(escape_csv "$validity_years"),"
     csv_line+="$(escape_csv "$actual_expiry"),"
     csv_line+="$(escape_csv "$fingerprint"),"
@@ -725,13 +739,15 @@ process_resource() {
 }
 
 # Initialize CSV file with headers
-echo "Secret/ConfigMap,Name,Namespace,Data Fields,Validity (years),Actual Expiry,Fingerprint,Managed Status,Managed Details,CA,TLS Registry annotations,OC Describe Command,OpenSSL Command" > "$CSV_FILE"
+echo "Secret/ConfigMap,Name,Namespace,Certificate Field,Validity (years),Actual Expiry,Fingerprint,Managed Status,Managed Details,CA,TLS Registry annotations,OC Describe Command,OpenSSL Command" > "$CSV_FILE"
 
-# Step 1: Get all secrets with their metadata and data keys only (avoid binary data)
-echo -e "${YELLOW}📋 Fetching all secrets from cluster...${NC}"
-# Get secrets with only metadata and data keys (not values) to avoid binary data issues
+# Target namespace
+TARGET_NAMESPACE="rhacs-operator"
+
+# Step 1: Get secrets from rhacs-operator namespace only
+echo -e "${YELLOW}📋 Fetching secrets from $TARGET_NAMESPACE namespace...${NC}"
 TEMP_SECRETS=$(mktemp)
-oc get secrets --all-namespaces -o json > "$TEMP_SECRETS" 2>/dev/null
+oc get secrets -n "$TARGET_NAMESPACE" -o json > "$TEMP_SECRETS" 2>/dev/null
 
 if [[ $? -ne 0 ]]; then
     echo -e "${RED}❌ Failed to get secrets. Make sure you're connected to a cluster.${NC}"
@@ -754,25 +770,21 @@ fi
 
 if [[ "$secret_count" == "0" ]]; then
     echo -e "${YELLOW}⚠️  No secrets found or JSON parse error. Trying alternative method...${NC}"
-    # Fallback: get secret names and process individually but still efficiently (avoid subshell for counting)
+    # Fallback: get secret names from target namespace and process individually
     TEMP_SECRET_LIST=$(mktemp)
-    oc get secrets --all-namespaces -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name --no-headers 2>/dev/null > "$TEMP_SECRET_LIST"
+    oc get secrets -n "$TARGET_NAMESPACE" -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name --no-headers 2>/dev/null > "$TEMP_SECRET_LIST"
     while IFS=$' \t' read -r namespace name rest; do
         if [[ -z "$namespace" || -z "$name" ]]; then
             continue
         fi
         ((total_secrets++))
-        # Quick check if secret has certificate fields using jsonpath
-        has_cert=$(oc get secret -n "$namespace" "$name" -o jsonpath='{.data}' 2>/dev/null | jq -r 'keys | map(select(. == "tls.crt" or . == "ca.crt" or . == "cert.crt" or . == "ca-bundle.crt")) | length' 2>/dev/null || echo "0")
-        if [[ "$has_cert" -gt 0 ]]; then
-            # Get full secret JSON for this resource only
-            secret_json=$(oc get secret -n "$namespace" "$name" -o json 2>/dev/null)
-            if [[ -n "$secret_json" ]]; then
-                result=$(process_resource "secret" "$secret_json" 2>/dev/null)
-                if [[ -n "$result" ]]; then
-                    echo "$result" >> "$CSV_FILE"
-                    ((cert_secrets++))
-                fi
+        # Get full secret JSON and let process_resource check for certificates
+        secret_json=$(oc get secret -n "$namespace" "$name" -o json 2>/dev/null)
+        if [[ -n "$secret_json" ]]; then
+            result=$(process_resource "secret" "$secret_json" 2>/dev/null)
+            if [[ -n "$result" ]]; then
+                echo "$result" >> "$CSV_FILE"
+                ((cert_secrets++))
             fi
         fi
     done < "$TEMP_SECRET_LIST"
@@ -797,20 +809,11 @@ else
         
         ((total_secrets++))
         
-        # Check if this secret has certificate data fields
-        has_cert_fields=$(echo "$secret_json" | jq -r 'if .data != null then (.data | keys | map(select(. == "tls.crt" or . == "ca.crt" or . == "cert.crt" or . == "ca-bundle.crt")) | length) else 0 end' 2>/dev/null || echo "0")
-        
-        if [[ "$has_cert_fields" -gt 0 ]]; then
-            # Verify it actually has a certificate field (not just kubeconfig)
-            has_cert=$(echo "$secret_json" | jq -r '.data | keys | map(select(. == "tls.crt" or . == "ca.crt" or . == "cert.crt" or . == "ca-bundle.crt")) | length' 2>/dev/null || echo "0")
-            if [[ "$has_cert" -gt 0 ]]; then
-                # Verify it has certificate data by checking process_resource output
-                result=$(process_resource "secret" "$secret_json" 2>/dev/null)
-                if [[ -n "$result" ]]; then
-                    echo "$result" >> "$CSV_FILE"
-                    ((cert_secrets++))
-                fi
-            fi
+        # Let process_resource check all fields for certificate data
+        result=$(process_resource "secret" "$secret_json" 2>/dev/null)
+        if [[ -n "$result" ]]; then
+            echo "$result" >> "$CSV_FILE"
+            ((cert_secrets++))
         fi
         
         ((secret_index++))
@@ -820,10 +823,10 @@ fi
 rm -f "$TEMP_SECRETS"
 echo -e "${GREEN}✅ Processed $cert_secrets secrets with certificate data (from $total_secrets total)${NC}"
 
-# Step 3: Get all configmaps with their metadata and data keys only (avoid binary data)
-echo -e "${YELLOW}📋 Fetching all configmaps from cluster...${NC}"
+# Step 3: Get configmaps from rhacs-operator namespace only
+echo -e "${YELLOW}📋 Fetching configmaps from $TARGET_NAMESPACE namespace...${NC}"
 TEMP_CONFIGMAPS=$(mktemp)
-oc get configmaps --all-namespaces -o json > "$TEMP_CONFIGMAPS" 2>/dev/null
+oc get configmaps -n "$TARGET_NAMESPACE" -o json > "$TEMP_CONFIGMAPS" 2>/dev/null
 
 if [[ $? -ne 0 ]]; then
     echo -e "${RED}❌ Failed to get configmaps.${NC}"
@@ -846,25 +849,21 @@ fi
 
 if [[ "$configmap_count" == "0" ]]; then
     echo -e "${YELLOW}⚠️  Using fallback method for configmaps...${NC}"
-    # Fallback: get configmap names and process individually (avoid subshell for counting)
+    # Fallback: get configmap names from target namespace and process individually
     TEMP_CONFIGMAP_LIST=$(mktemp)
-    oc get configmaps --all-namespaces -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name --no-headers 2>/dev/null > "$TEMP_CONFIGMAP_LIST"
+    oc get configmaps -n "$TARGET_NAMESPACE" -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name --no-headers 2>/dev/null > "$TEMP_CONFIGMAP_LIST"
     while IFS=$' \t' read -r namespace name rest; do
         if [[ -z "$namespace" || -z "$name" ]]; then
             continue
         fi
         ((total_configmaps++))
-        # Quick check if configmap has certificate fields
-        has_cert=$(oc get configmap -n "$namespace" "$name" -o jsonpath='{.data}' 2>/dev/null | jq -r 'keys | map(select(. == "tls.crt" or . == "ca.crt" or . == "cert.crt" or . == "ca-bundle.crt")) | length' 2>/dev/null || echo "0")
-        if [[ "$has_cert" -gt 0 ]]; then
-            # Get full configmap JSON for this resource only
-            configmap_json=$(oc get configmap -n "$namespace" "$name" -o json 2>/dev/null)
-            if [[ -n "$configmap_json" ]]; then
-                result=$(process_resource "configmap" "$configmap_json" 2>/dev/null)
-                if [[ -n "$result" ]]; then
-                    echo "$result" >> "$CSV_FILE"
-                    ((cert_configmaps++))
-                fi
+        # Get full configmap JSON and let process_resource check for certificates
+        configmap_json=$(oc get configmap -n "$namespace" "$name" -o json 2>/dev/null)
+        if [[ -n "$configmap_json" ]]; then
+            result=$(process_resource "configmap" "$configmap_json" 2>/dev/null)
+            if [[ -n "$result" ]]; then
+                echo "$result" >> "$CSV_FILE"
+                ((cert_configmaps++))
             fi
         fi
     done < "$TEMP_CONFIGMAP_LIST"
@@ -889,20 +888,11 @@ else
         
         ((total_configmaps++))
         
-        # Check if this configmap has certificate data fields
-        has_cert_fields=$(echo "$configmap_json" | jq -r 'if .data != null then (.data | keys | map(select(. == "tls.crt" or . == "ca.crt" or . == "cert.crt" or . == "ca-bundle.crt")) | length) else 0 end' 2>/dev/null || echo "0")
-        
-        if [[ "$has_cert_fields" -gt 0 ]]; then
-            # Verify it actually has a certificate field
-            has_cert=$(echo "$configmap_json" | jq -r '.data | keys | map(select(. == "tls.crt" or . == "ca.crt" or . == "cert.crt" or . == "ca-bundle.crt")) | length' 2>/dev/null || echo "0")
-            if [[ "$has_cert" -gt 0 ]]; then
-                # Verify it has certificate data by checking process_resource output
-                result=$(process_resource "configmap" "$configmap_json" 2>/dev/null)
-                if [[ -n "$result" ]]; then
-                    echo "$result" >> "$CSV_FILE"
-                    ((cert_configmaps++))
-                fi
-            fi
+        # Let process_resource check all fields for certificate data
+        result=$(process_resource "configmap" "$configmap_json" 2>/dev/null)
+        if [[ -n "$result" ]]; then
+            echo "$result" >> "$CSV_FILE"
+            ((cert_configmaps++))
         fi
         
         ((configmap_index++))
@@ -1012,15 +1002,15 @@ if [[ -f "$TEMP_CSV" ]]; then
 fi
 
 echo ""
-echo -e "${GREEN}✅ Cluster-wide certificate discovery completed!${NC}"
+echo -e "${GREEN}✅ RHACS Operator certificate discovery completed!${NC}"
 echo -e "${BLUE}📄 Output file: $CSV_FILE${NC}"
-echo -e "${YELLOW}📊 Scanned $total_scanned total resources, found $total_certs with certificate data${NC}"
+echo -e "${YELLOW}📊 Scanned $total_scanned total resources in namespace '$TARGET_NAMESPACE', found $total_certs with certificate data${NC}"
 echo ""
 echo -e "${YELLOW}📋 CSV Columns:${NC}"
 echo "   - Secret/ConfigMap: Resource type"
 echo "   - Name: Resource name"
 echo "   - Namespace: Kubernetes namespace"
-echo "   - Data Fields: Available certificate data fields (tls.crt, ca.crt, ca-bundle.crt, etc.)"
+echo "   - Certificate Field: The specific field name containing this certificate (each certificate gets its own row)"
 echo "   - Validity (years): Certificate validity in years"
 echo "   - Actual Expiry: Certificate expiration date"
 echo "   - Fingerprint: SHA256 fingerprint of the certificate"
